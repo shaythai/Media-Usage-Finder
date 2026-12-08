@@ -162,6 +162,11 @@ final class Usage_Matcher {
 				}
 			}
 
+			$style = $html->get_attribute( 'style' );
+			if ( is_string( $style ) && $this->matches_inline_style( $style, $post ) ) {
+				return true;
+			}
+
 			if ( 'IMG' === $tag || 'SOURCE' === $tag ) {
 				$srcset = $html->get_attribute( 'srcset' );
 				if ( is_string( $srcset ) ) {
@@ -181,6 +186,36 @@ final class Usage_Matcher {
 				if ( is_string( $class ) && in_array( $reference, preg_split( '/[\x20\t\n\r\f]+/', $class ), true ) ) {
 					return true;
 				}
+			}
+		}
+
+		return false;
+	}
+
+	private function matches_inline_style( string $style, \WP_Post $post ): bool {
+		if ( false === stripos( $style, 'url(' ) ) {
+			return false;
+		}
+
+		// Skip CSS comments and quoted text outside of url() functions.
+		$pattern = <<<'REGEX'
+~
+	/\* .*? (?: \*/ | \z ) (*SKIP)(*F)
+	| "(?: \\. | [^"\\] )*" (*SKIP)(*F)
+	| '(?: \\. | [^'\\] )*' (*SKIP)(*F)
+	| (?<![\w-]) url\( \s*
+		(?|
+			"((?: \\. | [^"\\] )*)"
+			| '((?: \\. | [^'\\] )*)'
+			| ((?: \\. | [^\s"'()\\] )+)
+		)
+	\s* \)
+~isx
+REGEX;
+		preg_match_all( $pattern, $style, $matches );
+		foreach ( $matches[1] ?? array() as $url ) {
+			if ( $this->matches_url( preg_replace( '~\\\\([^a-f0-9\r\n\f])~i', '$1', $url ), $post ) ) {
+				return true;
 			}
 		}
 

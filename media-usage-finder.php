@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Media Usage Finder
  * Description: Find posts and pages that use a file from the Media Library.
- * Version: 1.0.0
+ * Version: 1.0.1
  * Requires at least: 6.2
  * Requires PHP: 7.4
  * License: GPL-2.0-or-later
