@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name: Media Usage Finder
- * Description: Find posts and pages that use a file from the Media Library.
- * Version: 1.0.1
+ * Description: Find content that uses a file from the Media Library.
+ * Version: 1.1.0
  * Requires at least: 6.2
  * Requires PHP: 7.4
  * License: GPL-2.0-or-later
@@ -19,6 +19,8 @@ const AJAX_ACTION = 'media_usage_finder_lookup';
 const BATCH_SIZE = 75;
 
 add_filter( 'attachment_fields_to_edit', __NAMESPACE__ . '\\add_usage_link', 10, 2 );
+add_action( 'add_meta_boxes_attachment', __NAMESPACE__ . '\\add_usage_meta_box' );
+add_action( 'admin_enqueue_scripts', __NAMESPACE__ . '\\enqueue_attachment_edit_assets' );
 add_action( 'wp_enqueue_media', __NAMESPACE__ . '\\enqueue_assets' );
 add_action( 'wp_ajax_' . AJAX_ACTION, __NAMESPACE__ . '\\lookup' );
 
@@ -30,18 +32,50 @@ function add_usage_link( array $fields, \WP_Post $attachment ): array {
 	$fields['media-usage-finder'] = array(
 		'label' => esc_html__( 'Media usage', 'media-usage-finder' ),
 		'input' => 'html',
-		'html'  => sprintf(
-			'<a id="attachments-%1$d-media-usage-finder" href="#media-usage-finder-dialog" class="media-usage-finder-link" data-attachment-id="%1$d" aria-haspopup="dialog">%2$s</a>',
-			$attachment->ID,
-			esc_html__( 'View media usage', 'media-usage-finder' )
-		),
+		'html'  => usage_link( $attachment->ID ),
 		'show_in_edit' => false,
 	);
 
 	return $fields;
 }
 
+function add_usage_meta_box( \WP_Post $attachment ): void {
+	if ( current_user_can( 'edit_post', $attachment->ID ) ) {
+		add_meta_box(
+			'media-usage-finder-metabox',
+			__( 'Media usage', 'media-usage-finder' ),
+			__NAMESPACE__ . '\\render_usage_meta_box',
+			'attachment',
+			'side',
+			'high'
+		);
+	}
+}
+
+function render_usage_meta_box( \WP_Post $attachment ): void {
+	echo usage_link( $attachment->ID );
+}
+
+function usage_link( int $attachment_id ): string {
+	return sprintf(
+		'<a id="attachments-%1$d-media-usage-finder" href="#media-usage-finder-dialog" class="media-usage-finder-link" data-attachment-id="%1$d" aria-haspopup="dialog">%2$s</a>',
+		$attachment_id,
+		esc_html__( 'View media usage', 'media-usage-finder' )
+	);
+}
+
+function enqueue_attachment_edit_assets( string $hook ): void {
+	$screen = get_current_screen();
+	if ( 'post.php' === $hook && $screen && 'attachment' === $screen->post_type ) {
+		enqueue_assets();
+	}
+}
+
 function enqueue_assets(): void {
+	if ( wp_script_is( 'media-usage-finder', 'enqueued' ) ) {
+		return;
+	}
+
 	wp_enqueue_style( 'media-usage-finder', plugins_url( 'assets/dialog.css', __FILE__ ), array(), '1.0.0' );
 	wp_enqueue_script( 'media-usage-finder', plugins_url( 'assets/dialog.js', __FILE__ ), array(), '1.0.0', true );
 	wp_localize_script(
@@ -54,8 +88,8 @@ function enqueue_assets(): void {
 			'strings' => array(
 				'title' => __( 'Media usage', 'media-usage-finder' ),
 				'close' => __( 'Close', 'media-usage-finder' ),
-				'searching' => __( 'Checking posts and pages…', 'media-usage-finder' ),
-				'empty' => __( 'No references found in the posts and pages you can access.', 'media-usage-finder' ),
+				'searching' => __( 'Checking content for references…', 'media-usage-finder' ),
+				'empty' => __( 'No references found in the content you can access.', 'media-usage-finder' ),
 				'done' => __( 'Search complete.', 'media-usage-finder' ),
 				'error' => __( 'The search could not finish. Close this window and try again.', 'media-usage-finder' ),
 			),
@@ -100,9 +134,7 @@ function lookup(): void {
 				}
 
 				try {
-					if ( $local || current_user_can( 'edit_posts' ) || current_user_can( 'edit_pages' ) || current_user_can( 'upload_files' ) ) {
-						list( $results, $after_id ) = scan_posts( $matcher, $after, $local );
-					}
+					list( $results, $after_id ) = scan_posts( $matcher, $after, $local );
 				} finally {
 					if ( ! $local ) {
 						restore_current_blog();
@@ -157,14 +189,31 @@ function next_site( int $network_id, int $after ): ?\WP_Site {
 function scan_posts( Usage_Matcher $matcher, int $after, bool $local ): array {
 	global $wpdb;
 
+	$types = get_post_types( array(), 'objects' );
+	unset( $types['revision'] );
+
+	if ( ! $local && ! current_user_can( 'upload_files' ) ) {
+		$can_search = false;
+		foreach ( $types as $type ) {
+			if ( ! empty( $type->cap->edit_posts ) && current_user_can( $type->cap->edit_posts ) ) {
+				$can_search = true;
+				break;
+			}
+		}
+
+		if ( ! $can_search ) {
+			return array( array(), 0 );
+		}
+	}
+
+	$type_placeholders = implode( ', ', array_fill( 0, count( $types ), '%s' ) );
 	$ids = $wpdb->get_col(
 		$wpdb->prepare(
 			"SELECT ID FROM {$wpdb->posts}
-			WHERE ID > %d AND post_type IN ('post', 'page')
-			AND post_status NOT IN ('trash', 'auto-draft', 'inherit')
+			WHERE ID > %d AND post_type IN ({$type_placeholders})
+			AND post_status NOT IN ('trash', 'auto-draft')
 			ORDER BY ID ASC LIMIT %d",
-			$after,
-			BATCH_SIZE + 1
+			array_merge( array( $after ), array_keys( $types ), array( BATCH_SIZE + 1 ) )
 		)
 	);
 
@@ -176,13 +225,14 @@ function scan_posts( Usage_Matcher $matcher, int $after, bool $local ): array {
 	$site_name = is_multisite() ? get_bloginfo( 'name', 'raw' ) : '';
 	foreach ( $ids as $id ) {
 		$post = get_post( $id );
-		if ( ! $post ) {
+		if ( ! $post || ! isset( $types[ $post->post_type ] ) ) {
 			continue;
 		}
 
+		$type = $types[ $post->post_type ];
 		$can_edit = current_user_can( 'edit_post', $id );
 		$status = get_post_status_object( $post->post_status );
-		$public = $status && $status->public && '' === $post->post_password;
+		$public = $status && is_post_status_viewable( $status ) && is_post_type_viewable( $type ) && '' === $post->post_password;
 		if ( ! $can_edit && ! $public && ( ! $status || ! $status->private || ! current_user_can( 'read_post', $id ) || $post->post_password ) ) {
 			continue;
 		}
@@ -191,13 +241,13 @@ function scan_posts( Usage_Matcher $matcher, int $after, bool $local ): array {
 			continue;
 		}
 
-		$type = get_post_type_object( $post->post_type );
+		$edit_link = $can_edit ? get_edit_post_link( $id, 'raw' ) : '';
 		$results[] = array(
 			'title' => display_text( $post->post_title ) ?: __( '(no title)', 'media-usage-finder' ),
-			'type' => $type ? $type->labels->singular_name : $post->post_type,
+			'type' => $type->labels->singular_name,
 			'status' => $status ? $status->label : $post->post_status,
 			'site' => display_text( $site_name ),
-			'url' => $can_edit ? ( get_edit_post_link( $id, 'raw' ) ?: '' ) : ( $public ? get_permalink( $post ) : '' ),
+			'url' => $edit_link ?: ( $public ? get_permalink( $post ) : '' ),
 		);
 	}
 
